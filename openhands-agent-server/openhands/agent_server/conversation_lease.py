@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -16,6 +17,12 @@ logger = get_logger(__name__)
 LEASE_FILE_NAME = "owner_lease.json"
 LEASE_LOCK_FILE_NAME = ".owner_lease.lock"
 DEFAULT_LEASE_TTL_SECONDS = 45.0
+
+# openwebagent: 각 컨테이너 = /workspace 단독 소유 모델(동시 owner 없음). 유휴 회수(docker stop)
+# 후 비정상 종료로 남은 이전(죽은) 인스턴스의 미만료 stale lease를 재기동 시 steal해 최대 ~45s
+# 대화-로드 펜싱을 없앤다. orchestrator가 컨테이너에 -e OH_STEAL_STALE_LEASE=1 을 주입한다.
+# 기본 off → 업스트림(멀티-owner runtime-api) 동작 무변경.
+STEAL_STALE_LEASE = os.getenv("OH_STEAL_STALE_LEASE", "0") == "1"
 
 
 @dataclass(frozen=True)
@@ -91,13 +98,19 @@ class ConversationLease:
                 current_owner = payload["owner_instance_id"]
                 current_generation = payload["generation"]
                 expires_at = payload["expires_at"]
-                if current_owner != self._owner_instance_id and expires_at > now:
-                    raise ConversationLeaseHeldError(
-                        conversation_dir=self._conversation_dir,
-                        owner_instance_id=current_owner,
-                        expires_at=expires_at,
-                    )
                 same_owner = current_owner == self._owner_instance_id
+                if not same_owner and expires_at > now:
+                    if not STEAL_STALE_LEASE:
+                        raise ConversationLeaseHeldError(
+                            conversation_dir=self._conversation_dir,
+                            owner_instance_id=current_owner,
+                            expires_at=expires_at,
+                        )
+                    logger.warning(
+                        "Stealing unexpired lease from %s "
+                        "(OH_STEAL_STALE_LEASE; single-owner sandbox)",
+                        current_owner,
+                    )
                 generation = (
                     current_generation if same_owner else current_generation + 1
                 )
